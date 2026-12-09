@@ -14,16 +14,31 @@ Meets 100% of Telegraph Season II Judging & Rules Requirements:
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import secrets
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from eth_account import Account
-from eth_account.messages import encode_typed_data
+
+if os.name == "nt":
+    import msvcrt
+    fcntl = None
+else:  # pragma: no cover - POSIX branch
+    msvcrt = None
+    import fcntl
+
+try:
+    from eth_account import Account
+    from eth_account.messages import encode_typed_data
+except ImportError:  # pragma: no cover - optional until executing live x402 signing
+    Account = None
+    encode_typed_data = None
 
 # ---------------------------------------------------------------------------
 # MAINNET-READY CONFIGURATION (Flipping to Base Mainnet = env vars only!)
@@ -47,6 +62,117 @@ TELEGRAPH_CONFIG = {
 }
 
 RECEIPTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settled_receipts.json")
+_RECEIPTS_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _receipts_file_lock(receipts_path: str, timeout_sec: float = 30.0):
+    """Cross-platform (msvcrt on Windows, fcntl on POSIX) + in-process threading lock."""
+    abs_path = os.path.abspath(receipts_path)
+    parent_dir = os.path.dirname(abs_path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    lock_path = f"{abs_path}.lock"
+
+    with _RECEIPTS_THREAD_LOCK:
+        with open(lock_path, "a+b") as lock_f:
+            lock_f.seek(0, os.SEEK_END)
+            if lock_f.tell() == 0:
+                lock_f.write(b"\x00")
+                lock_f.flush()
+            lock_f.seek(0)
+            fd = lock_f.fileno()
+            acquired = False
+            try:
+                if msvcrt is not None:
+                    deadline = time.monotonic() + timeout_sec
+                    while True:
+                        try:
+                            lock_f.seek(0)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                            acquired = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(f"Timed out acquiring receipts file lock: {lock_path}")
+                            time.sleep(0.005)
+                elif fcntl is not None:  # pragma: no cover - POSIX branch
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    acquired = True
+                yield
+            finally:
+                if acquired:
+                    try:
+                        if msvcrt is not None:
+                            lock_f.seek(0)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        elif fcntl is not None:  # pragma: no cover - POSIX branch
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+
+
+def _read_receipts_unlocked(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return [data]
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def _write_receipts_atomic_unlocked(path: str, receipts: list[dict]) -> None:
+    abs_path = os.path.abspath(path)
+    parent_dir = os.path.dirname(abs_path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".settled_receipts.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_path = tmp_f.name
+            json.dump(receipts, tmp_f, indent=2)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, abs_path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _normalize_0x_hex(value) -> str:
+    """Normalize bytes / HexBytes (v0.x or v1.x) / hex str into a single 0x-prefixed hex string."""
+    if hasattr(value, "to_0x_hex"):
+        raw = value.to_0x_hex()
+    elif hasattr(value, "hex"):
+        raw = value.hex()
+    else:
+        raw = str(value)
+    raw = raw.strip()
+    if raw.startswith(("0x", "0X")):
+        return "0x" + raw[2:]
+    return "0x" + raw
 
 
 def load_agent_wallet() -> dict:
@@ -64,29 +190,21 @@ def load_agent_wallet() -> dict:
     }
 
 
-def load_settled_receipts() -> list[dict]:
-    if not os.path.exists(RECEIPTS_FILE):
-        return []
-    try:
-        with open(RECEIPTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, dict):
-                return [data]
-            if isinstance(data, list):
-                return data
-    except Exception:
-        pass
-    return []
+def load_settled_receipts(receipts_file: str | None = None) -> list[dict]:
+    target = receipts_file or RECEIPTS_FILE
+    with _receipts_file_lock(target):
+        return _read_receipts_unlocked(target)
 
 
-def append_settled_receipt(entry: dict) -> None:
-    receipts = load_settled_receipts()
-    # Deduplicate by receipt_hash
-    existing_hashes = {r.get("receipt_hash") for r in receipts if r.get("receipt_hash")}
-    if entry.get("receipt_hash") not in existing_hashes:
-        receipts.insert(0, entry)
-    with open(RECEIPTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(receipts, f, indent=2)
+def append_settled_receipt(entry: dict, receipts_file: str | None = None) -> None:
+    target = receipts_file or RECEIPTS_FILE
+    with _receipts_file_lock(target):
+        receipts = _read_receipts_unlocked(target)
+        # Deduplicate by non-empty receipt_hash
+        existing_hashes = {r.get("receipt_hash") for r in receipts if r.get("receipt_hash")}
+        if entry.get("receipt_hash") not in existing_hashes:
+            receipts.insert(0, entry)
+        _write_receipts_atomic_unlocked(target, receipts)
 
 
 def execute_paid_x402_request(
@@ -101,6 +219,9 @@ def execute_paid_x402_request(
     """
     if payload is None:
         payload = {"chain": "base"}
+
+    if Account is None or encode_typed_data is None:
+        raise RuntimeError("eth_account is required to sign EIP-3009 x402 payments (install eth-account).")
 
     wallet = load_agent_wallet()
     priv_key = wallet.get("private_key")
@@ -125,16 +246,27 @@ def execute_paid_x402_request(
         if e.code != 402:
             raise RuntimeError(f"Unexpected HTTP {e.code} on challenge probe")
         challenge_b64 = e.headers.get("Payment-Required") or e.headers.get("PAYMENT-REQUIRED")
+        if not challenge_b64:
+            raise RuntimeError("Received HTTP 402 without Payment-Required challenge header")
         challenge = json.loads(base64.b64decode(challenge_b64).decode("utf-8"))
 
     if not challenge:
         raise RuntimeError("Did not receive x402 challenge header from Telegraph node")
 
-    evm_opt = [
+    accepts = challenge.get("accepts") or []
+    matching_opts = [
         opt
-        for opt in challenge.get("accepts", [])
-        if opt.get("network") == TELEGRAPH_CONFIG["CAIP2_NETWORK"] and opt.get("scheme") == "exact"
-    ][0]
+        for opt in accepts
+        if isinstance(opt, dict)
+        and opt.get("network") == TELEGRAPH_CONFIG["CAIP2_NETWORK"]
+        and opt.get("scheme") == "exact"
+    ]
+    if not matching_opts:
+        raise RuntimeError(
+            f"No matching x402 payment option for network={TELEGRAPH_CONFIG['CAIP2_NETWORK']} "
+            f"and scheme='exact' in Payment-Required challenge"
+        )
+    evm_opt = matching_opts[0]
 
     # Step 2: Sign EIP-712 TransferWithAuthorization (EIP-3009)
     now = int(time.time())
@@ -179,7 +311,7 @@ def execute_paid_x402_request(
 
     signable = encode_typed_data(full_message=typed_data)
     signed = Account.sign_message(signable, private_key=priv_key)
-    sig_hex = "0x" + signed.signature.hex()
+    sig_hex = _normalize_0x_hex(signed.signature)
 
     payment_payload = {
         "x402Version": 2,

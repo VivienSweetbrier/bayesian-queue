@@ -1,9 +1,21 @@
-import jax
-import jax.numpy as jnp
-import numpyro
-import numpyro.distributions as dist
-from numpyro.infer import MCMC, NUTS
 import math
+import numpy as np
+
+try:
+    import jax
+    import jax.numpy as jnp
+    import numpyro
+    import numpyro.distributions as dist
+    from numpyro.infer import MCMC, NUTS
+    _HAS_JAX_NUMPYRO = True
+except ImportError:  # pragma: no cover - allows cached-sample verification without JAX/NumPyro
+    jax = None
+    jnp = np
+    numpyro = None
+    dist = None
+    MCMC = None
+    NUTS = None
+    _HAS_JAX_NUMPYRO = False
 
 # ==============================================================================
 # ADVERSARIAL QUEUE HARNESS: EMPIRICAL VERIFIER
@@ -28,21 +40,53 @@ def general_queue_model(arrival_counts, service_times, num_connections):
     mu = numpyro.deterministic("mu", 1.0 / mean_service_time)
     rho = numpyro.deterministic("rho", lambda_ / (num_connections * mu))
 
-def run_empirical_verification(arrival_counts, service_times, num_connections, proposed_bound_func):
+def sample_posterior_rho(
+    arrival_counts,
+    service_times,
+    num_connections,
+    num_warmup=1000,
+    num_samples=2000,
+    num_chains=2,
+    rng_seed=0,
+):
+    """Run NUTS MCMC once on static traffic observations and return posterior rho samples."""
+    if not _HAS_JAX_NUMPYRO:
+        raise RuntimeError(
+            "jax and numpyro are required for NUTS MCMC sampling; pass cached_rho_samples to run_empirical_verification."
+        )
     print("\n[VERIFIER] Ingesting non-memoryless traffic data...")
     kernel = NUTS(general_queue_model)
-    mcmc = MCMC(kernel, num_warmup=1000, num_samples=2000, num_chains=2, progress_bar=True)
-    mcmc.run(jax.random.PRNGKey(0), arrival_counts, service_times, num_connections)
-    
+    mcmc = MCMC(
+        kernel,
+        num_warmup=num_warmup,
+        num_samples=num_samples,
+        num_chains=num_chains,
+        progress_bar=True,
+    )
+    mcmc.run(jax.random.PRNGKey(rng_seed), arrival_counts, service_times, num_connections)
     samples = mcmc.get_samples()
-    rho_samples = samples["rho"]
-    p_saturation = jnp.mean(rho_samples >= 1.0)
-    
+    return samples["rho"]
+
+
+def run_empirical_verification(
+    arrival_counts,
+    service_times,
+    num_connections,
+    proposed_bound_func,
+    cached_rho_samples=None,
+):
+    if cached_rho_samples is not None:
+        rho_samples = jnp.asarray(cached_rho_samples)
+    else:
+        rho_samples = sample_posterior_rho(arrival_counts, service_times, num_connections)
+
+    p_saturation = float(jnp.mean(rho_samples >= 1.0))
+
     print(f"[VERIFIER] Empirical Probability of Saturation: {p_saturation * 100:.2f}%")
     print(f"[VERIFIER] 95% HDI for Traffic Intensity (rho): {jnp.percentile(rho_samples, jnp.array([2.5, 97.5]))}")
-    
-    is_stable_according_to_bound = proposed_bound_func(rho_samples)
-    
+
+    is_stable_according_to_bound = bool(proposed_bound_func(rho_samples))
+
     if is_stable_according_to_bound and p_saturation > 0.05:
         print("\n[!] REJECTION: Proposed bound violated thermodynamic reality.")
         print("[!] Feedback to Generator: False Positive on Stability. Mutate bound.")

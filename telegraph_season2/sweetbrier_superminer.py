@@ -9,10 +9,13 @@ and millisecond response latency (<1s target) to dominate Validator Spot Checks 
 Epoch Tournaments.
 """
 
+import ctypes
 import hashlib
+import hmac
 import math
 import os
 import re
+import statistics
 import sys
 import time
 import urllib.request
@@ -20,8 +23,8 @@ import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from datetime import datetime, timezone
-from typing import Optional
-from fastapi import FastAPI, Query
+from typing import Annotated, Optional, Sequence
+from fastapi import FastAPI, Header, HTTPException, Query
 
 app = FastAPI(
     title="Sweetbrier SuperMiner (Telegraph Season II)",
@@ -210,13 +213,226 @@ def semantic_similarity(
 
 # ---------------------------------------------------------------------------
 # 3. ENERGY, POWER & COMPUTE (GRID_POWER_PRICE, MINING_HASHPRICE_VERIFY)
+#    + Bridge 2 Scaffold: Optional fortchuck exact linear-box projection
 # ---------------------------------------------------------------------------
+_FORTCHUCK_CTYPES_CACHE: dict[tuple[str, int], Optional[object]] = {}
+
+
+def _validate_linear_box_inputs(
+    z: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    a: Sequence[float],
+    b: float,
+) -> tuple[list[float], list[float], list[float], list[float], float, float, float]:
+    d = len(z)
+    if d < 1 or len(lower) != d or len(upper) != d or len(a) != d:
+        raise ValueError(f"z, lower, upper, a must be non-empty 1D sequences of equal length (got d={d}).")
+    zv = [float(x) for x in z]
+    lv = [float(x) for x in lower]
+    uv = [float(x) for x in upper]
+    av = [float(x) for x in a]
+    bv = float(b)
+    if any(not math.isfinite(x) for x in zv + lv + uv + av) or not math.isfinite(bv):
+        raise ValueError("Linear-box projection inputs must all be finite.")
+    for i in range(d):
+        if lv[i] > uv[i]:
+            raise ValueError(f"Invalid box bounds at index {i}: lower={lv[i]} > upper={uv[i]}.")
+    b_min = math.fsum(av[i] * lv[i] if av[i] >= 0.0 else av[i] * uv[i] for i in range(d))
+    b_max = math.fsum(av[i] * uv[i] if av[i] >= 0.0 else av[i] * lv[i] for i in range(d))
+    tol_feas = 1e-12 * max(1.0, abs(bv), abs(b_min), abs(b_max))
+    if bv < b_min - tol_feas or bv > b_max + tol_feas:
+        raise ValueError(f"Infeasible linear-box constraint: b={bv} outside [{b_min}, {b_max}].")
+    return zv, lv, uv, av, bv, b_min, b_max
+
+
+def _project_linear_box_python(
+    zv: list[float],
+    lv: list[float],
+    uv: list[float],
+    av: list[float],
+    bv: float,
+    b_min: float,
+    b_max: float,
+) -> tuple[list[float], float]:
+    """Exact KKT piecewise-linear + safeguarded bisection projection onto {l <= w <= u : a^T w = b}."""
+    d = len(zv)
+    b_eff = min(max(bv, b_min), b_max)
+
+    def _eval_w(nu: float) -> list[float]:
+        return [min(uv[i], max(lv[i], zv[i] - nu * av[i])) for i in range(d)]
+
+    def _g(nu: float) -> float:
+        w = _eval_w(nu)
+        return math.fsum(av[i] * w[i] for i in range(d)) - b_eff
+
+    nonzero_idx = [i for i in range(d) if av[i] != 0.0]
+    if not nonzero_idx:
+        return _eval_w(0.0), 0.0
+
+    # KKT breakpoints where z_i - nu * a_i hits l_i or u_i; g(nu) is piecewise-linear & non-increasing.
+    kinks = sorted({
+        (zv[i] - bound) / av[i]
+        for i in nonzero_idx
+        for bound in (lv[i], uv[i])
+    })
+
+    lo_idx = 0
+    hi_idx = len(kinks) - 1
+    g_lo = _g(kinks[lo_idx])
+    g_hi = _g(kinks[hi_idx])
+
+    if g_lo <= 0.0:
+        nu_star = kinks[lo_idx]
+        return _eval_w(nu_star), float(nu_star)
+    if g_hi >= 0.0:
+        nu_star = kinks[hi_idx]
+        return _eval_w(nu_star), float(nu_star)
+
+    while hi_idx - lo_idx > 1:
+        mid_idx = (lo_idx + hi_idx) // 2
+        g_mid = _g(kinks[mid_idx])
+        if g_mid == 0.0:
+            nu_star = kinks[mid_idx]
+            return _eval_w(nu_star), float(nu_star)
+        if g_mid > 0.0:
+            lo_idx = mid_idx
+            g_lo = g_mid
+        else:
+            hi_idx = mid_idx
+            g_hi = g_mid
+
+    nu_lo = kinks[lo_idx]
+    nu_hi = kinks[hi_idx]
+    if g_lo != g_hi:
+        nu_star = nu_lo + (nu_hi - nu_lo) * (g_lo / (g_lo - g_hi))
+    else:
+        nu_star = 0.5 * (nu_lo + nu_hi)
+
+    # Safeguarded bisection polish for <= 1e-14 feasibility residual.
+    res_tol = 1e-14 * max(1.0, abs(b_eff))
+    if abs(_g(nu_star)) > res_tol:
+        a_nu, b_nu = nu_lo, nu_hi
+        for _ in range(80):
+            mid = 0.5 * (a_nu + b_nu)
+            gm = _g(mid)
+            nu_star = mid
+            if abs(gm) <= res_tol or (b_nu - a_nu) <= 1e-15 * max(1.0, abs(a_nu), abs(b_nu)):
+                break
+            if gm > 0.0:
+                a_nu = mid
+            else:
+                b_nu = mid
+
+    return _eval_w(nu_star), float(nu_star)
+
+
+def _load_fortchuck_ctypes_fn() -> Optional[object]:
+    lib_path = os.getenv("FORTCHUCK_LIB", "").strip()
+    if not lib_path:
+        return None
+    cache_key = (lib_path, id(ctypes.CDLL))
+    if cache_key in _FORTCHUCK_CTYPES_CACHE:
+        return _FORTCHUCK_CTYPES_CACHE[cache_key]
+    fn = None
+    try:
+        lib = ctypes.CDLL(lib_path)
+        cand = getattr(lib, "fortchuck_project_linear_box", None)
+        if cand is not None:
+            try:
+                cand.argtypes = [
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                cand.restype = ctypes.c_int32
+            except Exception:
+                pass
+            fn = cand
+    except Exception:
+        fn = None
+    _FORTCHUCK_CTYPES_CACHE[cache_key] = fn
+    return fn
+
+
+def _project_linear_box_with_backend(
+    z: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    a: Sequence[float],
+    b: float,
+) -> tuple[list[float], float, str]:
+    """Project z onto {lower <= w <= upper : a^T w = b} via fortchuck or exact KKT fallback."""
+    zv, lv, uv, av, bv, b_min, b_max = _validate_linear_box_inputs(z, lower, upper, a, b)
+    d = len(zv)
+
+    # Tier 1: Python `fortchuck` package (exact signature: project_linear_box(z, lower, upper, a, b) -> (z_proj, nu))
+    try:
+        import fortchuck as _fc_mod
+    except ImportError:
+        _fc_mod = None
+    if _fc_mod is not None and hasattr(_fc_mod, "project_linear_box"):
+        try:
+            z_proj_raw, nu_raw = _fc_mod.project_linear_box(zv, lv, uv, av, bv)
+            w_out = [float(x) for x in z_proj_raw]
+            nu_out = float(nu_raw)
+            if len(w_out) == d and math.isfinite(nu_out) and all(math.isfinite(x) for x in w_out):
+                return w_out, nu_out, "fortchuck_python"
+        except Exception:
+            pass
+
+    # Tier 2: Optional ctypes `FORTCHUCK_LIB` (`fortchuck_project_linear_box` C-ABI)
+    c_fn = _load_fortchuck_ctypes_fn()
+    if c_fn is not None:
+        try:
+            arr_t = ctypes.c_double * d
+            l_c = arr_t(*lv)
+            u_c = arr_t(*uv)
+            a_c = arr_t(*av)
+            z_c = arr_t(*zv)
+            nu_c = ctypes.c_double(0.0)
+            status = int(c_fn(ctypes.c_int32(d), l_c, u_c, a_c, ctypes.c_double(bv), z_c, ctypes.byref(nu_c)))
+            if status == 0:
+                w_out = [float(z_c[i]) for i in range(d)]
+                nu_out = float(nu_c.value)
+                if math.isfinite(nu_out) and all(math.isfinite(x) for x in w_out):
+                    return w_out, nu_out, "fortchuck_ctypes"
+        except Exception:
+            pass
+
+    # Tier 3: Pure-Python exact KKT piecewise-linear + bisection fallback
+    w_out, nu_out = _project_linear_box_python(zv, lv, uv, av, bv, b_min, b_max)
+    return w_out, nu_out, "python_kkt_fallback"
+
+
+def fortchuck_project_linear_box(
+    z: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    a: Sequence[float],
+    b: float,
+) -> tuple[list[float], float]:
+    """Euclidean projection onto `{w in [lower, upper]^d : a^T w = b}`.
+
+    Matches `fortchuck.project_linear_box(z, lower, upper, a, b) -> (z_proj, nu)`
+    with optional `fortchuck` Python/ctypes acceleration and exact pure-Python KKT fallback.
+    """
+    z_proj, nu, _ = _project_linear_box_with_backend(z, lower, upper, a, b)
+    return z_proj, nu
+
+
 @app.get("/mining-hashprice")
 def mining_hashprice(
     btc_price_usd: float = Query(92500.0, description="Current BTC spot price in USD"),
     network_hashrate_ehs: float = Query(780.0, description="Bitcoin network hashrate in EH/s"),
     power_cost_kwh: float = Query(0.045, description="Site electricity cost in USD per kWh"),
     asic_efficiency_jth: float = Query(17.5, description="Fleet efficiency in J/TH (e.g. S21 Pro = 15-17.5)"),
+    total_site_mw: Annotated[float, Query(description="Total site power capacity in MW for continuous allocation")] = 100.0,
+    ai_compute_margin_usd_per_mw_day: Annotated[float, Query(description="Benchmark AI compute lease net margin in USD/MW/day")] = 1200.0,
 ):
     # 144 blocks/day * 3.125 BTC subsidy + ~0.25 BTC fees = ~486 BTC/day
     daily_btc_mined = 144.0 * 3.375
@@ -224,6 +440,22 @@ def mining_hashprice(
     daily_power_cost_per_ph = (asic_efficiency_jth * 1000.0 / 1000.0) * 24.0 * power_cost_kwh
     net_margin_per_ph_day = hashprice_per_ph_day - daily_power_cost_per_ph
     recommended_allocation = "MINE_BTC" if net_margin_per_ph_day > 18.0 else "LEASE_AI_COMPUTE"
+
+    # Continuous MW allocation across [btc_mining_mw, ai_compute_mw, grid_reserve_mw] via linear-box projection
+    site_mw = max(1.0, float(total_site_mw))
+    ph_per_mw = 1000.0 / max(float(asic_efficiency_jth), 1.0)
+    btc_margin_per_mw_day = net_margin_per_ph_day * ph_per_mw
+    ai_margin_mw = max(1.0, float(ai_compute_margin_usd_per_mw_day))
+    margin_spread = (btc_margin_per_mw_day - ai_margin_mw) / max(abs(ai_margin_mw), 500.0)
+    btc_pref = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, 2.0 * margin_spread))))
+    curtail_pref = min(0.35, max(0.05, 0.05 + max(0.0, power_cost_kwh - 0.055) * 4.0))
+    active_mw = site_mw * (1.0 - curtail_pref)
+    z_target = [active_mw * btc_pref, active_mw * (1.0 - btc_pref), site_mw * curtail_pref]
+    lower = [0.0, 0.0, 0.05 * site_mw]
+    upper = [0.95 * site_mw, 0.95 * site_mw, 0.50 * site_mw]
+    a_weights = [1.0, 1.0, 1.0]
+    w_proj, nu_mw, solver_backend = _project_linear_box_with_backend(z_target, lower, upper, a_weights, site_mw)
+    budget_residual = abs(math.fsum(ai * wi for ai, wi in zip(a_weights, w_proj)) - site_mw)
 
     return _provenance_envelope(
         "MINING_HASHPRICE_VERIFY",
@@ -233,7 +465,20 @@ def mining_hashprice(
             "net_margin_usd_per_ph_day": round(net_margin_per_ph_day, 2),
             "breakeven_kwh_usd": round(hashprice_per_ph_day / max(asic_efficiency_jth * 24.0, 1.0), 4),
             "recommended_allocation": recommended_allocation,
-            "summary": f"Hashprice ${hashprice_per_ph_day:.2f}/PH/day vs power ${daily_power_cost_per_ph:.2f}/PH/day -> {recommended_allocation}.",
+            "continuous_mw_allocation": {
+                "total_site_mw": round(site_mw, 4),
+                "btc_mining_mw": round(w_proj[0], 4),
+                "ai_compute_mw": round(w_proj[1], 4),
+                "grid_reserve_mw": round(w_proj[2], 4),
+                "btc_share": round(w_proj[0] / site_mw, 4),
+                "ai_compute_share": round(w_proj[1] / site_mw, 4),
+                "grid_reserve_share": round(w_proj[2] / site_mw, 4),
+                "btc_margin_usd_per_mw_day": round(btc_margin_per_mw_day, 2),
+                "kkt_dual_nu": round(nu_mw, 8),
+                "budget_residual": budget_residual,
+                "solver_backend": solver_backend,
+            },
+            "summary": f"Hashprice ${hashprice_per_ph_day:.2f}/PH/day vs power ${daily_power_cost_per_ph:.2f}/PH/day -> {recommended_allocation} (BTC {w_proj[0]:.1f}MW / AI {w_proj[1]:.1f}MW / Reserve {w_proj[2]:.1f}MW).",
         },
     )
 
@@ -347,6 +592,84 @@ def fraud_query(
 # 5. OMEGAMINER ENGINE: NON-MEMORYLESS (M/G/c) WEIBULL BAYESIAN QUEUE VERIFIER
 #    ("The Society Unfucker" — https://github.com/VivienSweetbrier/bayesian-queue)
 # ---------------------------------------------------------------------------
+_STD_NORMAL = statistics.NormalDist()
+_TRIAD_INV_NORMAL_CACHE: dict[tuple[str, int], tuple[Optional[object], str]] = {}
+
+
+def _probe_inv_normal_callable(fn) -> bool:
+    """Validate that a loaded native `inv_normal_cdf` matches Phi^{-1}(p) across central quantiles."""
+    try:
+        v25 = float(fn(0.25))
+        v75 = float(fn(0.75))
+        v90 = float(fn(0.90))
+    except Exception:
+        return False
+    return (
+        math.isfinite(v25)
+        and math.isfinite(v75)
+        and math.isfinite(v90)
+        and abs(v25 + 0.67448975) < 1e-2
+        and abs(v75 - 0.67448975) < 1e-2
+        and abs(v90 - 1.28155156) < 1e-2
+    )
+
+
+def _resolve_triad_inv_normal_cdf() -> tuple[Optional[object], str]:
+    """Optional `triad-core` ctypes bridge when `TRIAD_CORE_LIB` is set; clean fallback to stdlib."""
+    lib_path = os.getenv("TRIAD_CORE_LIB", "").strip()
+    if not lib_path:
+        return None, "stdlib_statistics"
+
+    cache_key = (lib_path, id(ctypes.CDLL))
+    cached = _TRIAD_INV_NORMAL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    resolved: tuple[Optional[object], str] = (None, "stdlib_statistics")
+    try:
+        lib = ctypes.CDLL(lib_path)
+        for sym_name in ("inv_normal_cdf", "triad_inv_normal_cdf"):
+            fn = getattr(lib, sym_name, None)
+            if fn is None:
+                continue
+            for c_type, abi_tag in ((ctypes.c_float, "f32"), (ctypes.c_double, "f64")):
+                try:
+                    fn.argtypes = [c_type]
+                    fn.restype = c_type
+                except Exception:
+                    pass
+                if _probe_inv_normal_callable(fn):
+                    resolved = (fn, f"triad_core_ctypes_{abi_tag}")
+                    break
+            if resolved[0] is not None:
+                break
+    except Exception:
+        resolved = (None, "stdlib_statistics")
+
+    _TRIAD_INV_NORMAL_CACHE[cache_key] = resolved
+    return resolved
+
+
+def inv_normal_cdf(u: float) -> float:
+    """Compute exact standard normal quantile Phi^{-1}(u) with optional triad-core ctypes bridge."""
+    p = min(max(float(u), 1e-12), 1.0 - 1e-12)
+    native_fn, _ = _resolve_triad_inv_normal_cdf()
+    if native_fn is not None:
+        try:
+            val = float(native_fn(p))
+            if math.isfinite(val):
+                return val
+        except Exception:
+            pass
+    return _STD_NORMAL.inv_cdf(p)
+
+
+def get_inv_normal_cdf_backend() -> str:
+    """Return active backend identifier for `inv_normal_cdf`."""
+    _, backend = _resolve_triad_inv_normal_cdf()
+    return backend
+
+
 def _mgc_weibull_posterior(
     arrival_rate_lambda: float,
     weibull_scale: float,
@@ -355,7 +678,7 @@ def _mgc_weibull_posterior(
     num_samples: int = 500,
 ) -> dict:
     """
-    Computes the posterior traffic intensity (rho) distribution, Kingman/Allen-Cunneen
+    Computes the posterior traffic intensity (rho) distribution, Sakasegawa M/G/c
     heavy-tailed queue delay, 95% HDI, and saturation probability P(rho >= 1.0)
     for non-memoryless M/G/c channels with Weibull service times.
     """
@@ -378,9 +701,9 @@ def _mgc_weibull_posterior(
     # Deterministic quasi-Monte Carlo posterior dispersion over Gamma(lambda) & Weibull(k, scale)
     rho_samples = []
     for i in range(1, num_samples + 1):
-        # Halton/box-muller deterministic normal quantile z in [-2.8, 2.8]
+        # Exact inverse normal CDF quantile z = Phi^{-1}(u) (optional triad-core ctypes bridge)
         u = i / (num_samples + 1.0)
-        z = math.sqrt(2.0) * math.erfinv(2.0 * u - 1.0) if hasattr(math, "erfinv") else (u - 0.5) * 3.464
+        z = inv_normal_cdf(u)
         # Heavy-tailed dispersion scales with sqrt(1 + cs2) / sqrt(N_eff)
         sigma_rel = min(0.45, 0.06 * math.sqrt(1.0 + min(cs2, 25.0)))
         sample_rho = max(0.01, rho_point * math.exp(z * sigma_rel - 0.5 * (sigma_rel ** 2)))
@@ -396,9 +719,14 @@ def _mgc_weibull_posterior(
     # VivienSweetbrier/bayesian-queue candidate bound: (p95_rho + 0.1 * tail_volatility) < 1.0 and p_sat <= 0.05
     thermodynamically_stable = bool((p95_rho + 0.1 * tail_var) < 1.0 and p_saturation <= 0.05)
 
-    # Allen-Cunneen / Kingman heavy-tailed waiting time approximation (seconds/minutes)
+    # Sakasegawa (1977) M/G/c heavy-tailed waiting time approximation
+    # Reduces identically to exact Pollaczek-Khinchine at c = 1: ((1 + cs2) / 2) * rho / (1 - rho)
     eff_rho = min(0.985, rho_point)
-    wait_multiplier = ((1.0 + cs2) / 2.0) * (eff_rho ** math.sqrt(2.0 * (c + 1))) / max(1.0 - eff_rho, 0.015)
+    wait_multiplier = (
+        ((1.0 + cs2) / 2.0)
+        * (eff_rho ** (math.sqrt(2.0 * (c + 1)) - 1.0))
+        / (c * max(1.0 - eff_rho, 0.015))
+    )
     expected_queue_wait = mean_s * wait_multiplier
     expected_total_sojourn = mean_s + expected_queue_wait
 
@@ -497,6 +825,26 @@ def datacenter_telemetry(
 ):
     q = _mgc_weibull_posterior(arrival_rate_qps, weibull_scale_sec, weibull_k, gpu_workers_c)
     sla_healthy = bool(pue <= 1.35 and q["thermodynamically_stable"])
+
+    # Continuous GPU shard allocation across [realtime_inference, batch_compute, headroom_reserve]
+    # subject to PUE-discounted power-weighted capacity constraint a^T w = b, 0 <= w <= c.
+    c_f = float(max(1, int(gpu_workers_c)))
+    pue_eff = max(1.0, float(pue))
+    a_weights = [1.0, 0.85, 0.35]
+    eff_budget = c_f / pue_eff
+    sat_pressure = min(1.0, float(q["traffic_intensity_rho"]) + float(q["p_saturation"]))
+    z_realtime = c_f * min(0.95, 0.35 + 0.55 * sat_pressure)
+    z_headroom = c_f * (0.08 + 0.18 * float(q["p_saturation"]))
+    z_batch = max(0.0, c_f - z_realtime - z_headroom)
+    w_proj, nu_gpu, solver_backend = _project_linear_box_with_backend(
+        [z_realtime, z_batch, z_headroom],
+        [0.0, 0.0, 0.0],
+        [c_f, c_f, c_f],
+        a_weights,
+        eff_budget,
+    )
+    budget_residual = abs(math.fsum(ai * wi for ai, wi in zip(a_weights, w_proj)) - eff_budget)
+
     return _provenance_envelope(
         "DATACENTER_TELEMETRY_VERIFY",
         {
@@ -505,6 +853,16 @@ def datacenter_telemetry(
             "sla_healthy": sla_healthy,
             "queue_saturation_probability": q["p_saturation"],
             "bayesian_queue_metrics": q,
+            "continuous_gpu_allocation": {
+                "effective_capacity_budget": round(eff_budget, 4),
+                "power_weights": a_weights,
+                "realtime_inference_shards": round(w_proj[0], 4),
+                "batch_compute_shards": round(w_proj[1], 4),
+                "headroom_reserve_shards": round(w_proj[2], 4),
+                "kkt_dual_nu": round(nu_gpu, 8),
+                "budget_residual": budget_residual,
+                "solver_backend": solver_backend,
+            },
             "summary": f"Cluster {cluster_id} PUE={pue:.2f}, M/G/{gpu_workers_c} rho={q['traffic_intensity_rho']:.3f}, P(sat)={q['p_saturation']:.1%} -> {'HEALTHY' if sla_healthy else 'THROTTLE_OR_REROUTE'}.",
         },
     )
@@ -551,10 +909,232 @@ def serve_miner_yaml():
         return f.read()
 
 
+_DEFAULT_SCORER_WASM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sweetbrier_scorer.wasm")
+_TELEGRAPH_WASM_ABI = {
+    "memory": "memory",
+    "alloc": "func",
+    "dealloc": "func",
+    "rank_answer": "func",
+}
+
+
+def _read_wasm_uleb128(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return val, pos
+        shift += 7
+        if shift > 35:
+            raise ValueError("Invalid ULEB128 integer in WASM binary.")
+    raise ValueError("Truncated ULEB128 integer in WASM binary.")
+
+
+def inspect_wasm_exports(wasm_bytes: bytes) -> dict[str, str]:
+    """Parse WebAssembly 1.0 binary export section in pure Python and return `{export_name: kind}`."""
+    if not isinstance(wasm_bytes, (bytes, bytearray)) or len(wasm_bytes) < 8:
+        raise ValueError("WASM binary too short.")
+    if wasm_bytes[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise ValueError("Invalid WASM magic header or unsupported version.")
+
+    kind_map = {0: "func", 1: "table", 2: "memory", 3: "global"}
+    exports: dict[str, str] = {}
+    pos = 8
+    total_len = len(wasm_bytes)
+    while pos < total_len:
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = _read_wasm_uleb128(wasm_bytes, pos)
+        sec_end = pos + sec_len
+        if sec_end > total_len:
+            raise ValueError("Truncated WASM section.")
+        if sec_id == 7:  # Export section
+            count, p = _read_wasm_uleb128(wasm_bytes, pos)
+            for _ in range(count):
+                name_len, p = _read_wasm_uleb128(wasm_bytes, p)
+                if p + name_len + 1 > sec_end:
+                    raise ValueError("Truncated WASM export entry.")
+                name = bytes(wasm_bytes[p : p + name_len]).decode("utf-8")
+                p += name_len
+                kind_byte = wasm_bytes[p]
+                p += 1
+                _, p = _read_wasm_uleb128(wasm_bytes, p)
+                exports[name] = kind_map.get(kind_byte, f"unknown_{kind_byte}")
+        pos = sec_end
+    return exports
+
+
+def _is_valid_telegraph_wasm_abi(exports: dict[str, str]) -> bool:
+    return all(exports.get(name) == expected_kind for name, expected_kind in _TELEGRAPH_WASM_ABI.items())
+
+
+def _instantiate_wasm_evaluator_runtime(wasm_bytes: bytes):
+    """Instantiate Telegraph WASM evaluator via optional wasmtime or wasmer runtime if installed."""
+    # Try wasmtime first
+    try:
+        import wasmtime  # type: ignore
+    except ImportError:
+        wasmtime = None
+
+    if wasmtime is not None:
+        engine = wasmtime.Engine()
+        store = wasmtime.Store(engine)
+        module = wasmtime.Module(engine, wasm_bytes)
+        instance = wasmtime.Instance(store, module, [])
+        exp = instance.exports(store)
+        for req_name in _TELEGRAPH_WASM_ABI:
+            if req_name not in exp:
+                raise ValueError(f"wasmtime module missing required Telegraph export: {req_name}")
+        mem = exp["memory"]
+        alloc_fn = exp["alloc"]
+        dealloc_fn = exp["dealloc"]
+        rank_fn = exp["rank_answer"]
+
+        def _rank_wasmtime(question: str, ground_truth: str, miner_answer: str) -> float:
+            qb = (question or "").encode("utf-8")
+            gtb = (ground_truth or "").encode("utf-8")
+            mab = (miner_answer or "").encode("utf-8")
+            qp = int(alloc_fn(store, len(qb))) if qb else 0
+            gtp = int(alloc_fn(store, len(gtb))) if gtb else 0
+            map_ = int(alloc_fn(store, len(mab))) if mab else 0
+            try:
+                if qb:
+                    mem.write(store, qb, qp)
+                if gtb:
+                    mem.write(store, gtb, gtp)
+                if mab:
+                    mem.write(store, mab, map_)
+                return float(rank_fn(store, qp, len(qb), gtp, len(gtb), map_, len(mab)))
+            finally:
+                if mab:
+                    dealloc_fn(store, map_, len(mab))
+                if gtb:
+                    dealloc_fn(store, gtp, len(gtb))
+                if qb:
+                    dealloc_fn(store, qp, len(qb))
+
+        return "wasmtime", _rank_wasmtime
+
+    # Try wasmer next
+    try:
+        import wasmer  # type: ignore
+    except ImportError:
+        wasmer = None
+
+    if wasmer is not None:
+        store = wasmer.Store()
+        module = wasmer.Module(store, wasm_bytes)
+        instance = wasmer.Instance(module)
+        for req_name in _TELEGRAPH_WASM_ABI:
+            if not hasattr(instance.exports, req_name):
+                raise ValueError(f"wasmer module missing required Telegraph export: {req_name}")
+        mem = instance.exports.memory
+        alloc_fn = instance.exports.alloc
+        dealloc_fn = instance.exports.dealloc
+        rank_fn = instance.exports.rank_answer
+
+        def _rank_wasmer(question: str, ground_truth: str, miner_answer: str) -> float:
+            qb = (question or "").encode("utf-8")
+            gtb = (ground_truth or "").encode("utf-8")
+            mab = (miner_answer or "").encode("utf-8")
+            qp = int(alloc_fn(len(qb))) if qb else 0
+            gtp = int(alloc_fn(len(gtb))) if gtb else 0
+            map_ = int(alloc_fn(len(mab))) if mab else 0
+            try:
+                buf = mem.uint8_view()
+                for idx, byte in enumerate(qb):
+                    buf[qp + idx] = byte
+                for idx, byte in enumerate(gtb):
+                    buf[gtp + idx] = byte
+                for idx, byte in enumerate(mab):
+                    buf[map_ + idx] = byte
+                return float(rank_fn(qp, len(qb), gtp, len(gtb), map_, len(mab)))
+            finally:
+                if mab:
+                    dealloc_fn(map_, len(mab))
+                if gtb:
+                    dealloc_fn(gtp, len(gtb))
+                if qb:
+                    dealloc_fn(qp, len(qb))
+
+        return "wasmer", _rank_wasmer
+
+    return "metadata_only", None
+
+
+def load_telegraph_evaluator_wasm(wasm_path: Optional[str] = None) -> dict:
+    """Bridge 2 loader hook for an optional DarkSnail WASM32 Telegraph evaluator module.
+
+    Checks `wasm_path` or `DARKSNAIL_TELEGRAPH_WASM`, validates the required Telegraph ABI
+    (`memory`, `alloc`, `dealloc`, `rank_answer`), optionally instantiates with `wasmtime`
+    or `wasmer` when installed, and cleanly falls back to `sweetbrier_scorer.wasm` path/metadata.
+    """
+    env_override = (wasm_path if wasm_path is not None else os.getenv("DARKSNAIL_TELEGRAPH_WASM", "")).strip()
+    fallback_reason: Optional[str] = None
+    selected_path = _DEFAULT_SCORER_WASM_PATH
+    source = "sweetbrier_scorer_default"
+    wasm_bytes: bytes = b""
+    exports: dict[str, str] = {}
+
+    if env_override:
+        try:
+            if not os.path.isfile(env_override):
+                raise FileNotFoundError(f"WASM override path does not exist: {env_override}")
+            with open(env_override, "rb") as f:
+                cand_bytes = f.read()
+            cand_exports = inspect_wasm_exports(cand_bytes)
+            if not _is_valid_telegraph_wasm_abi(cand_exports):
+                missing = [k for k, v in _TELEGRAPH_WASM_ABI.items() if cand_exports.get(k) != v]
+                raise ValueError(f"WASM module missing required Telegraph ABI exports: {missing}")
+            selected_path = os.path.abspath(env_override)
+            wasm_bytes = cand_bytes
+            exports = cand_exports
+            source = "darksnail_wasm_override"
+        except Exception as exc:
+            fallback_reason = str(exc)
+            source = "sweetbrier_scorer_fallback"
+
+    if not wasm_bytes:
+        with open(_DEFAULT_SCORER_WASM_PATH, "rb") as f:
+            wasm_bytes = f.read()
+        exports = inspect_wasm_exports(wasm_bytes)
+        selected_path = os.path.abspath(_DEFAULT_SCORER_WASM_PATH)
+
+    abi_valid = _is_valid_telegraph_wasm_abi(exports)
+    runtime_name = "metadata_only"
+    rank_fn = None
+    if abi_valid:
+        try:
+            runtime_name, rank_fn = _instantiate_wasm_evaluator_runtime(wasm_bytes)
+        except Exception as exc:
+            fallback_reason = fallback_reason or f"WASM runtime init fallback: {exc}"
+            runtime_name, rank_fn = "metadata_only", None
+
+    return {
+        "path": selected_path,
+        "source": source,
+        "size_bytes": len(wasm_bytes),
+        "sha256": "0x" + hashlib.sha256(wasm_bytes).hexdigest(),
+        "abi_valid": abi_valid,
+        "required_exports": list(_TELEGRAPH_WASM_ABI.keys()),
+        "exports": exports,
+        "runtime": runtime_name,
+        "rank_answer": rank_fn,
+        "fallback_reason": fallback_reason,
+    }
+
+
 @app.get("/sweetbrier_scorer.wasm")
 def serve_scorer_wasm():
-    wasm_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sweetbrier_scorer.wasm")
-    return FileResponse(wasm_path, media_type="application/wasm", filename="sweetbrier_scorer.wasm")
+    evaluator = load_telegraph_evaluator_wasm()
+    return FileResponse(
+        evaluator["path"],
+        media_type="application/wasm",
+        filename=os.path.basename(evaluator["path"]),
+    )
 
 
 
@@ -574,8 +1154,42 @@ def get_agent_receipts():
     }
 
 
+def _verify_admin_bearer_token(authorization: Optional[str]) -> None:
+    """Fail-closed Bearer token check for spend-triggering endpoints using constant-time compare."""
+    expected_token = os.getenv("TELEGRAPH_ADMIN_TOKEN", "").strip()
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="TELEGRAPH_ADMIN_TOKEN is not configured; /api/agent/buy is disabled.",
+        )
+    if not isinstance(authorization, str):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing Authorization Bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    scheme, sep, provided_token = authorization.strip().partition(" ")
+    provided_token = provided_token.strip()
+    if sep != " " or scheme.lower() != "bearer" or not provided_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid Authorization header; expected 'Bearer <token>'.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not hmac.compare_digest(provided_token.encode("utf-8"), expected_token.encode("utf-8")):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid admin Bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 @app.post("/api/agent/buy")
-def buy_telegraph_intent(req: BuyIntentRequest):
+def buy_telegraph_intent(
+    req: BuyIntentRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    _verify_admin_bearer_token(authorization)
     record = tg_agent.execute_paid_x402_request(
         miner_id=req.miner_id,
         endpoint=req.endpoint,
@@ -707,6 +1321,7 @@ def spend_panel_dashboard():
         <span id="receipt-count">0 Settled</span>
       </h2>
       <div class="controls">
+        <input id="admin-token" type="password" autocomplete="off" placeholder="Admin Bearer Token" style="background:#0d111a;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-family:var(--mono);font-size:12px;min-width:200px;"/>
         <button onclick="buyIntent('/gas-price', 'GAS_PRICE', {chain: 'base'})">
           ⚡ Buy Live GAS_PRICE ($0.01 USDC x402)
         </button>
@@ -727,7 +1342,7 @@ def spend_panel_dashboard():
         <span>Track 01 + 02</span>
       </h2>
       <p style="font-size:13px; color:var(--muted); margin-top:0;">
-        Powered by <a href="https://github.com/VivienSweetbrier/bayesian-queue" target="_blank">VivienSweetbrier/bayesian-queue</a>
+        Powered by <a href="https://github.com/VivienSweetbrier/bayesian-queue" target="_blank" rel="noopener noreferrer">VivienSweetbrier/bayesian-queue</a>
         (Non-Memoryless Weibull Heavy-Tailed Traffic & Thermodynamic Equilibrium Verifier) + <code>sweetbrier_scorer.wasm</code> (321B).
       </p>
       <div id="omega-metrics"></div>
@@ -736,44 +1351,125 @@ def spend_panel_dashboard():
 </div>
 
 <script>
+function safeHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function appendLabeledSpan(parent, labelText, valueNodeOrText) {
+  const wrap = document.createElement('span');
+  const label = document.createElement('span');
+  label.className = 'label';
+  label.textContent = labelText + ' ';
+  wrap.appendChild(label);
+  if (valueNodeOrText instanceof Node) {
+    wrap.appendChild(valueNodeOrText);
+  } else {
+    wrap.appendChild(document.createTextNode(String(valueNodeOrText ?? '')));
+  }
+  parent.appendChild(wrap);
+}
+
+function createSafeLink(url, linkText) {
+  const safeHref = safeHttpsUrl(url);
+  if (!safeHref) {
+    const fallback = document.createElement('span');
+    fallback.textContent = String(linkText ?? '');
+    return fallback;
+  }
+  const a = document.createElement('a');
+  a.href = safeHref;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.textContent = String(linkText ?? '');
+  return a;
+}
+
 async function loadDashboard() {
   const res = await fetch('/api/agent/receipts');
   const data = await res.json();
-  document.getElementById('boundary-banner').textContent = data.config.TESTNET_BOUNDARY_NOTE;
-  document.getElementById('chain-badge').textContent = data.config.NETWORK_LABEL + ' (Chain ID: ' + data.config.CHAIN_ID + ')';
-  document.getElementById('wallet-badge').innerHTML = 'Payer: <a href="' + data.config.EXPLORER_ADDRESS_BASE + data.wallet + '" target="_blank">' + data.wallet.slice(0,10) + '...' + data.wallet.slice(-6) + '</a>';
-  renderReceipts(data.receipts);
+  document.getElementById('boundary-banner').textContent = String(data.config.TESTNET_BOUNDARY_NOTE ?? '');
+  document.getElementById('chain-badge').textContent = String(data.config.NETWORK_LABEL ?? '') + ' (Chain ID: ' + String(data.config.CHAIN_ID ?? '') + ')';
+
+  const walletBadge = document.getElementById('wallet-badge');
+  walletBadge.replaceChildren();
+  const walletStr = String(data.wallet || '');
+  const shortWallet = walletStr.length > 16 ? (walletStr.slice(0, 10) + '...' + walletStr.slice(-6)) : walletStr;
+  walletBadge.appendChild(document.createTextNode('Payer: '));
+  const explorerBase = String((data.config && data.config.EXPLORER_ADDRESS_BASE) || '');
+  walletBadge.appendChild(createSafeLink(explorerBase + walletStr, shortWallet));
+
+  renderReceipts(Array.isArray(data.receipts) ? data.receipts : []);
   loadOmegaPreview();
 }
 
 function renderReceipts(receipts) {
   document.getElementById('receipt-count').textContent = receipts.length + ' Settled On-Chain';
   const container = document.getElementById('receipts-list');
-  container.innerHTML = receipts.map(r => `
-    <div class="receipt-card">
-      <div class="receipt-row">
-        <span><span class="label">Intent:</span> <strong>${r.intent}</strong></span>
-        <span><span class="label">Miner ID:</span> #${r.miner} (${r.miner_name || 'TxLens'})</span>
-        <span><span class="label">Amount:</span> <strong>$${(Number(r.amount_uusdc || 10000)/1e6).toFixed(2)} USDC</strong> (${r.rail})</span>
-      </div>
-      <div class="receipt-row">
-        <span><span class="label">Network:</span> ${r.chain} (Epoch #${r.epoch_id})</span>
-        <span><span class="label">Latency:</span> ${r.duration_ms || 685} ms</span>
-      </div>
-      <div class="receipt-row">
-        <span><span class="label">BaseScan Tx:</span> <a href="${r.basescan_url}" target="_blank" rel="noopener">${r.tx_hash} ↗</a></span>
-      </div>
-      <div class="receipt-row">
-        <span><span class="label">Receipt Hash:</span> <code>${r.receipt_hash}</code></span>
-      </div>
-      <div class="receipt-row">
-        <span><span class="label">Signal Proof:</span> <a href="${r.signal_verify_url}" target="_blank" rel="noopener">${r.signal_hash} ↗</a></span>
-      </div>
-      <div class="answer-box">
-        <strong>Verified Output:</strong> ${(r.result && (r.result.summary || r.result.answer)) ? (r.result.summary || r.result.answer) : JSON.stringify(r.result)}
-      </div>
-    </div>
-  `).join('');
+  container.replaceChildren();
+
+  for (const r of receipts) {
+    const card = document.createElement('div');
+    card.className = 'receipt-card';
+
+    const row1 = document.createElement('div');
+    row1.className = 'receipt-row';
+    const intentStrong = document.createElement('strong');
+    intentStrong.textContent = String(r.intent ?? '');
+    appendLabeledSpan(row1, 'Intent:', intentStrong);
+    appendLabeledSpan(row1, 'Miner ID:', '#' + String(r.miner ?? '') + ' (' + String(r.miner_name || 'TxLens') + ')');
+    const amountWrap = document.createElement('span');
+    const amountStrong = document.createElement('strong');
+    amountStrong.textContent = '$' + (Number(r.amount_uusdc || 10000) / 1e6).toFixed(2) + ' USDC';
+    amountWrap.appendChild(amountStrong);
+    amountWrap.appendChild(document.createTextNode(' (' + String(r.rail ?? '') + ')'));
+    appendLabeledSpan(row1, 'Amount:', amountWrap);
+    card.appendChild(row1);
+
+    const row2 = document.createElement('div');
+    row2.className = 'receipt-row';
+    appendLabeledSpan(row2, 'Network:', String(r.chain ?? '') + ' (Epoch #' + String(r.epoch_id ?? 0) + ')');
+    appendLabeledSpan(row2, 'Latency:', String(r.duration_ms || 685) + ' ms');
+    card.appendChild(row2);
+
+    const row3 = document.createElement('div');
+    row3.className = 'receipt-row';
+    appendLabeledSpan(row3, 'BaseScan Tx:', createSafeLink(r.basescan_url, String(r.tx_hash ?? '') + ' ↗'));
+    card.appendChild(row3);
+
+    const row4 = document.createElement('div');
+    row4.className = 'receipt-row';
+    const hashCode = document.createElement('code');
+    hashCode.textContent = String(r.receipt_hash ?? '');
+    appendLabeledSpan(row4, 'Receipt Hash:', hashCode);
+    card.appendChild(row4);
+
+    const row5 = document.createElement('div');
+    row5.className = 'receipt-row';
+    appendLabeledSpan(row5, 'Signal Proof:', createSafeLink(r.signal_verify_url, String(r.signal_hash ?? '') + ' ↗'));
+    card.appendChild(row5);
+
+    const answerBox = document.createElement('div');
+    answerBox.className = 'answer-box';
+    const answerLabel = document.createElement('strong');
+    answerLabel.textContent = 'Verified Output: ';
+    answerBox.appendChild(answerLabel);
+    const outText = (r.result && (r.result.summary || r.result.answer))
+      ? String(r.result.summary || r.result.answer)
+      : JSON.stringify(r.result ?? {});
+    answerBox.appendChild(document.createTextNode(outText));
+    card.appendChild(answerBox);
+
+    container.appendChild(card);
+  }
 }
 
 async function loadOmegaPreview() {
@@ -785,29 +1481,61 @@ async function loadOmegaPreview() {
     fetch('/grid-power-price?region=MANITOBA_HYDRO').then(r=>r.json())
   ]);
   const box = document.getElementById('omega-metrics');
-  box.innerHTML = [sniper, eta, dc, hp, ai].map(item => `
-    <div class="omega-box">
-      <div class="receipt-row">
-        <strong>${item.intent}</strong>
-        <span style="color:#f472b6">${item.attestation}</span>
-      </div>
-      <div style="color:#cbd5e1; margin: 4px 0;">${item.summary}</div>
-      <div style="color:var(--muted); font-size:11px;">SHA-256 Receipt: ${item.verification_hash.slice(0, 34)}...</div>
-    </div>
-  `).join('');
+  box.replaceChildren();
+
+  for (const item of [sniper, eta, dc, hp, ai]) {
+    const omegaBox = document.createElement('div');
+    omegaBox.className = 'omega-box';
+
+    const headerRow = document.createElement('div');
+    headerRow.className = 'receipt-row';
+    const intentEl = document.createElement('strong');
+    intentEl.textContent = String(item.intent ?? '');
+    const attEl = document.createElement('span');
+    attEl.style.color = '#f472b6';
+    attEl.textContent = String(item.attestation ?? '');
+    headerRow.appendChild(intentEl);
+    headerRow.appendChild(attEl);
+    omegaBox.appendChild(headerRow);
+
+    const summaryEl = document.createElement('div');
+    summaryEl.style.color = '#cbd5e1';
+    summaryEl.style.margin = '4px 0';
+    summaryEl.textContent = String(item.summary ?? '');
+    omegaBox.appendChild(summaryEl);
+
+    const receiptEl = document.createElement('div');
+    receiptEl.style.color = 'var(--muted)';
+    receiptEl.style.fontSize = '11px';
+    const vh = String(item.verification_hash ?? '');
+    receiptEl.textContent = 'SHA-256 Receipt: ' + vh.slice(0, 34) + '...';
+    omegaBox.appendChild(receiptEl);
+
+    box.appendChild(omegaBox);
+  }
 }
 
 async function buyIntent(endpoint, intent_label, payload) {
   const status = document.getElementById('status-line');
+  const tokenInput = document.getElementById('admin-token');
+  const token = tokenInput ? tokenInput.value.trim() : '';
+  const headers = {'Content-Type': 'application/json'};
+  if (token) {
+    headers['Authorization'] = 'Bearer ' + token;
+  }
   status.textContent = '⏳ Signing EIP-3009 TransferWithAuthorization & settling on Base Sepolia via Telegraph x402...';
   try {
     const res = await fetch('/api/agent/buy', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers,
       body: JSON.stringify({miner_id: '9002', endpoint, intent_label, payload})
     });
     const data = await res.json();
-    status.textContent = '✅ Settled on Base Sepolia! Tx: ' + data.settled.tx_hash;
+    if (!res.ok) {
+      status.textContent = '❌ Auth/Request Error (' + res.status + '): ' + String(data.detail || 'Forbidden');
+      return;
+    }
+    status.textContent = '✅ Settled on Base Sepolia! Tx: ' + String((data.settled && data.settled.tx_hash) || '');
     loadDashboard();
   } catch (e) {
     status.textContent = '❌ Error: ' + e.message;
@@ -822,11 +1550,20 @@ loadDashboard();
 
 @app.get("/health")
 def health():
+    wasm_meta = load_telegraph_evaluator_wasm()
     return {
         "ok": True,
         "miner": "sweetbrier-omegaminer",
         "engine": "VivienSweetbrier/bayesian-queue M/G/c Weibull + Sweetbrier Causal SMC",
         "intents_active": 15,
+        "inv_normal_cdf_backend": get_inv_normal_cdf_backend(),
+        "wasm_evaluator": {
+            "source": wasm_meta["source"],
+            "sha256": wasm_meta["sha256"],
+            "size_bytes": wasm_meta["size_bytes"],
+            "abi_valid": wasm_meta["abi_valid"],
+            "runtime": wasm_meta["runtime"],
+        },
     }
 
 
